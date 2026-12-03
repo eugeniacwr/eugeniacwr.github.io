@@ -3,9 +3,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "playwright test"
+    "build": "node build.mjs",
+    "test": "npm run build && playwright test"
   },
   "devDependencies": {
-    "@playwright/test": "1.64.0"
+    "@playwright/test": "1.64.0",
+    "esbuild": "0.28.2",
+    "vgpu": "0.6.0"
   }
 }

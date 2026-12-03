@@ -5,24 +5,46 @@ import { expect, test } from '@playwright/test';
 const SITE = 'https://site.test/';
 const FOLDER = path.join(import.meta.dirname, '..');
 
+test.use({ channel: 'chromium' });
+
 test.beforeEach(({ context }) => context.route(`${SITE}**`, (route) => {
   const { pathname } = new URL(route.request().url());
-  const file = path.join(FOLDER, pathname.endsWith('/') ? `${pathname}index.html` : pathname);
+  const name = pathname.replace(/^\/repo\//, '/').replace(/\/$/, '/index.html');
+  const file = path.join(FOLDER, name);
   return existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404 });
 }));
 
-async function open(page) {
-  const response = await page.goto(SITE);
+async function open(page, address = SITE) {
+  const response = await page.goto(address);
   expect(response.status(), 'index.html loads').toBe(200);
 }
 
 const menuLink = (page, id) => page.locator(`nav a[href="#${id}"]`);
 const prompt = (page) => page.locator('.hero-prompt a');
+const promptArrives = (page) => expect(prompt(page)).toHaveCSS('opacity', '1');
 const heading = (page, id) => page.locator(`h2#${id}, #${id} h2`).first();
 
 const scrollEnd = (page) => page.evaluate(() => new Promise((resolve) => {
   addEventListener('scrollend', () => resolve(), { once: true });
 }));
+
+for (const address of [SITE, `${SITE}repo/`]) {
+  test(`the site runs at ${address} on its own files`, async ({ page }) => {
+    const problems = [];
+    const isOwnPageFile = (url) => url === address || url.startsWith(`${address}assets/`);
+    page.on('pageerror', (error) => problems.push(error.message));
+    page.on('requestfailed', (request) => problems.push(`failed: ${request.url()}`));
+    page.on('response', (response) => {
+      if (!response.ok() || !isOwnPageFile(response.url())) problems.push(`${response.status()}: ${response.url()}`);
+    });
+    await open(page, address);
+    await page.evaluate(() => fetch(document.querySelector('link[rel=icon]').href));
+    await page.locator('footer').scrollIntoViewIfNeeded();
+    await expect(page.locator('footer')).toBeInViewport();
+    await page.waitForLoadState('networkidle');
+    expect(problems).toEqual([]);
+  });
+}
 
 test.describe('links', () => {
   for (const id of ['about', 'work', 'experience', 'skills', 'contact']) {
@@ -48,12 +70,13 @@ test.describe('links', () => {
   ]) {
     test(`${action} on the prompt leads to About and focuses its heading`, async ({ page }) => {
       await open(page);
-      await expect(prompt(page)).toBeVisible();
+      await promptArrives(page);
       const arrived = scrollEnd(page);
       await use(prompt(page));
       await arrived;
       await expect(heading(page, 'about')).toBeInViewport({ ratio: 0.95 });
       await expect(heading(page, 'about')).toBeFocused();
+      await expect(prompt(page)).toBeHidden();
     });
   }
 });
@@ -74,6 +97,17 @@ const expectNameLit = async (page) => {
   const signs = page.locator('.hero-name .sign');
   await expect(signs).toHaveCount(2);
   for (const sign of await signs.all()) await expect(sign).not.toHaveCSS('text-shadow', 'none');
+};
+
+const expectWaterMoves = async (page) => {
+  const picture = () => page.locator('canvas.water').evaluate((canvas) => {
+    const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+    const pixels = new Uint32Array(data.buffer);
+    return { colours: new Set(pixels).size, sum: pixels.reduce((sum, pixel) => sum + pixel, 0) };
+  });
+  await expect.poll(async () => (await picture()).colours).toBeGreaterThan(100);
+  const { sum } = await picture();
+  await expect.poll(async () => (await picture()).sum).not.toBe(sum);
 };
 
 test.describe('with scripts off', () => {
@@ -107,11 +141,110 @@ test('with every script blocked, the name lights and the prompt arrives', async 
   await showSecond(2);
   await expectNameLit(page);
   await showSecond(4.5);
-  await expect(prompt(page)).toBeVisible();
-  await expect(prompt(page)).toHaveCSS('opacity', '1');
+  await promptArrives(page);
   expect(await hiddenText(page)).toEqual([]);
   await prompt(page).click();
   await expect(heading(page, 'about')).toBeFocused();
+});
+
+test('with every script 2.5 s late, the name is lit and stays lit', async ({ page }) => {
+  let scriptsSent = false;
+  await page.route('**/*.js', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    scriptsSent = true;
+    await route.fallback();
+  });
+  await page.goto(SITE, { waitUntil: 'commit' });
+  await expectNameLit(page);
+  expect(scriptsSent).toBe(false);
+
+  const wentDark = page.evaluate(async () => {
+    let dark = false;
+    for (const end = performance.now() + 3000; performance.now() < end;) {
+      await new Promise(requestAnimationFrame);
+      dark ||= [...document.querySelectorAll('.sign')].some((sign) => {
+        const { textShadow, opacity } = getComputedStyle(sign);
+        return textShadow === 'none' || opacity !== '1';
+      });
+    }
+    return dark;
+  });
+  await expect(page.locator('.hero')).toHaveAttribute('data-water', 'gpu');
+  expect(await wentDark).toBe(false);
+});
+
+test('without city.js, the name and the prompt still appear', async ({ page }) => {
+  await page.route('**/city.js', (route) => route.abort());
+  await open(page);
+  await expectNameLit(page);
+  await expect(prompt(page)).toBeVisible();
+});
+
+test.describe('water', () => {
+  const hero = (page) => page.locator('.hero');
+
+  for (const [problem, breakWebGpu] of [
+    ['without WebGPU', () => Object.defineProperty(navigator, 'gpu', { value: undefined })],
+    ['when WebGPU has no adapter', () => { GPU.prototype.requestAdapter = async () => null; }],
+  ]) {
+    test(`${problem}, the simpler water shows`, async ({ page }) => {
+      await page.addInitScript(breakWebGpu);
+      await open(page);
+      await expectWaterMoves(page);
+      await expect(hero(page)).not.toHaveAttribute('data-water');
+    });
+  }
+
+  test('the simpler water takes over when the graphics device is lost', async ({ page }) => {
+    await page.addInitScript(() => {
+      const { requestDevice } = GPUAdapter.prototype;
+      GPUAdapter.prototype.requestDevice = async function (...options) {
+        window.testDevice = await requestDevice.apply(this, options);
+        return window.testDevice;
+      };
+    });
+    await open(page);
+    await expect(hero(page)).toHaveAttribute('data-water', 'gpu');
+    await page.evaluate(() => window.testDevice.destroy());
+    await expect(hero(page)).not.toHaveAttribute('data-water');
+    await expectWaterMoves(page);
+  });
+});
+
+test.describe('the prompt leaves for good', () => {
+  const expectGone = (page) => expect(prompt(page)).toBeHidden();
+
+  test('after scrolling past it, without moving anything', async ({ page }) => {
+    await open(page);
+    await promptArrives(page);
+    const aboutBefore = await page.locator('#about').evaluate((about) => about.offsetTop);
+    await page.evaluate(() => scrollTo({ top: innerHeight / 2, behavior: 'instant' }));
+    await expectGone(page);
+    await page.evaluate(() => scrollTo({ top: 0, behavior: 'instant' }));
+    await page.waitForTimeout(600);
+    await expectGone(page);
+    expect(await page.locator('#about').evaluate((about) => about.offsetTop)).toBe(aboutBefore);
+  });
+
+  test('not after a short scroll', async ({ page }) => {
+    await open(page);
+    await expect(prompt(page)).toBeVisible();
+    await page.evaluate(() => scrollTo({ top: innerHeight / 3, behavior: 'instant' }));
+    await page.waitForTimeout(600);
+    await expect(prompt(page)).toBeVisible();
+  });
+});
+
+test('printing part-way through a visit leaves the scene running', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await open(page);
+  await page.emulateMedia({ media: 'print' });
+  await page.waitForTimeout(300);
+  await page.emulateMedia({ media: null });
+  await page.waitForTimeout(300);
+  expect(errors).toEqual([]);
+  await expect(page.locator('.hero')).toHaveAttribute('data-water', 'gpu');
 });
 
 test('the menu stays put when the fonts arrive late', async ({ page }) => {

@@ -18,6 +18,13 @@
 }
 
 @font-face {
+  font-family: 'Figtree Menu';
+  font-weight: 400 700;
+  font-display: optional;
+  src: url(fonts/figtree-latin.woff2) format('woff2'), url('fonts/figtree-latin.woff2?disk') format('woff2');
+}
+
+@font-face {
   font-family: Gloock;
   font-display: swap;
   src: url(fonts/gloock-latin.woff2) format('woff2');
@@ -118,6 +125,7 @@ nav {
   align-items: center;
   justify-content: center;
   height: 100%;
+  font-family: 'Figtree Menu', Arial, sans-serif;
   font-size: 16px;
   white-space: nowrap;
 }

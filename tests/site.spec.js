@@ -114,6 +114,105 @@ test('with every script blocked, the name lights and the prompt arrives', async 
   await expect(heading(page, 'about')).toBeFocused();
 });
 
+test('the menu stays put when the fonts arrive late', async ({ page }) => {
+  let sendFonts;
+  const fontsMaySend = new Promise((resolve) => { sendFonts = resolve; });
+  await page.route('**/*.woff2', async (route) => {
+    await fontsMaySend;
+    await route.fallback();
+  });
+  await page.goto(SITE, { waitUntil: 'domcontentloaded' });
+  const places = () => page.locator('nav a').evaluateAll((links) => links.map((link) => link.getBoundingClientRect().x));
+  await page.waitForTimeout(500);
+  const before = await places();
+  sendFonts();
+  await page.waitForFunction(() => document.fonts.check('18px Figtree'));
+  await page.evaluate(() => document.fonts.ready);
+  expect(await places()).toEqual(before);
+});
+
+test.describe('section animations', () => {
+  const row = (page) => page.locator('#experience [data-fx=row]').first();
+  const tile = (page) => page.locator('#work .tile').first();
+
+  const jumpTo = (element) => element.evaluate(async (target) => {
+    target.scrollIntoView({ block: 'center', behavior: 'instant' });
+    for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
+  });
+  const expectWaiting = (element) => expect(element).toHaveAttribute('data-fx-on', 'wait');
+  const expectFinal = async (element) => {
+    await expect(element).not.toHaveAttribute('data-fx-on');
+    expect(await element.evaluate((target) => target.getAnimations({ subtree: true }).length)).toBe(0);
+  };
+  const expectToPlayInView = async (page, element) => {
+    const played = page.waitForFunction((target) => target.dataset.fxOn === 'play', await element.elementHandle());
+    await jumpTo(element);
+    await played;
+    await expectFinal(element);
+  };
+
+  for (const [name, element] of [['an Experience row', row], ['a work tile', tile]]) {
+    test(`${name} waits below the screen, plays in view, then is done`, async ({ page }) => {
+      await open(page);
+      await expectWaiting(element(page));
+      await expectToPlayInView(page, element(page));
+      await jumpTo(page.locator('.hero'));
+      await jumpTo(element(page));
+      expect(await element(page).getAttribute('data-fx-on')).toBeNull();
+    });
+  }
+
+  test('a row that was skipped plays on return, and its text shows', async ({ page }) => {
+    await open(page);
+    await expectWaiting(row(page));
+    await jumpTo(page.locator('footer'));
+    await expect(page.locator('#contact h2')).not.toHaveAttribute('data-fx-on');
+    await expectWaiting(row(page));
+    await expectToPlayInView(page, row(page));
+    for (const text of await row(page).locator('> *').all()) await expect(text).toHaveCSS('opacity', '1');
+  });
+
+  test('after a reload part-way down, only the sections below still play', async ({ page }) => {
+    await open(page);
+    await jumpTo(page.locator('#experience .timeline').first());
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(1000);
+
+    const hello = page.locator('#contact h2');
+    await expectWaiting(hello);
+    const unfinished = await page.evaluate(() => [...document.querySelectorAll('[data-fx-on]')]
+      .filter((element) => element.getBoundingClientRect().top < innerHeight)
+      .map((element) => element.textContent.trim()));
+    expect(unfinished).toEqual([]);
+    await expectToPlayInView(page, hello);
+  });
+
+  test('on a very tall screen, the last heading isn\'t left waiting', async ({ page }) => {
+    await page.setViewportSize({ width: 2160, height: 3840 });
+    await open(page);
+    await jumpTo(page.locator('footer'));
+    await expectFinal(page.locator('#contact h2'));
+  });
+
+  test('a menu link shows the text of its rows at once', async ({ page }) => {
+    await open(page);
+    await expectWaiting(row(page));
+    await menuLink(page, 'experience').click();
+    for (const text of await row(page).locator('> *').all()) {
+      expect(await text.evaluate((element) => element.getAnimations().length)).toBe(0);
+      await expect(text).toHaveCSS('opacity', '1');
+    }
+  });
+
+  test('with reduced motion, nothing waits or plays', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await open(page);
+    await jumpTo(row(page));
+    await expect(page.locator('[data-fx-on]')).toHaveCount(0);
+    expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
+  });
+});
+
 test.describe('fit', () => {
   test.use({ contextOptions: { reducedMotion: 'reduce' } });
 
